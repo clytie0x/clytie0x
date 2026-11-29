@@ -2,14 +2,16 @@ name: Update Banner by Thailand Time
 
 on:
   schedule:
-    - cron: "0 23 * * *"   # 06:00 Asia/Bangkok (Morning)
-    - cron: "0 4 * * *"    # 11:00 Asia/Bangkok (Day)
-    - cron: "30 9 * * *"   # 16:30 Asia/Bangkok (Golden Hour)
-    - cron: "0 12 * * *"   # 19:00 Asia/Bangkok (Night)
+    # Every 15 minutes, off the hour. GitHub starts scheduled runs late under load,
+    # worst at the top of the hour (it was 4-10 hours late with one run per scene),
+    # so instead of firing once per scene change, check often: each run picks the
+    # scene from the clock and commits only when it changes. Scenes change at
+    # 06:00, 11:00, 16:30 and 19:00 Bangkok (23:00, 04:00, 09:30, 12:00 UTC).
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       phase:
-        description: "Scene phase (auto, morning, day, golden, night)"
+        description: "Scene to show (auto = by Thailand time). A forced scene lasts until the next scheduled run, at most 15 minutes."
         required: false
         default: "auto"
         type: choice
