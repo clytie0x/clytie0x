@@ -1,0 +1,16 @@
+name = "clytie0x-banner"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "bun run build:scenes"
+
+[vars]
+DEFAULT_LAT = "7.0086"
+DEFAULT_LON = "100.4747"
+DEFAULT_LOCATION = "Hat Yai, TH"
+UTC_OFFSET_MINUTES = "420"
+WEATHER_CACHE_SECONDS = "600"
+
+# Optional custom domain route once your Cloudflare zone is configured:
+# routes = [{ pattern = "banner.teerapat.codes/*", zone_name = "teerapat.codes" }]

@@ -1,1 +1,5 @@
 __pycache__/
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+worker/src/scenes.generated.ts

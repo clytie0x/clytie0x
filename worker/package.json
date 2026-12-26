@@ -1,0 +1,20 @@
+{
+  "name": "clytie0x-banner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "build:scenes": "bun run scripts/sync-scenes.ts",
+    "typecheck": "bun run build:scenes && tsc --noEmit",
+    "test": "bun run build:scenes && bun test",
+    "dev": "bun run build:scenes && wrangler dev",
+    "check": "bun run typecheck && bun run test && wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
+  }
+}
