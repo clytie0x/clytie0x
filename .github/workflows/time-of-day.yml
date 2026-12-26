@@ -1,17 +1,14 @@
 name: Update Banner by Thailand Time
 
+# Live banner updates are served dynamically by worker/ at:
+# https://clytie0x-banner.teerapatv-c.workers.dev/room.svg
+# The schedule trigger is disabled so GitHub Actions no longer makes daily bot commits;
+# this workflow remains available for manual updates to the static assets/room.svg fallback.
 on:
-  schedule:
-    # Every 15 minutes, off the hour. GitHub starts scheduled runs late under load,
-    # worst at the top of the hour (it was 4-10 hours late with one run per scene),
-    # so instead of firing once per scene change, check often: each run picks the
-    # scene from the clock and commits only when it changes. Scenes change at
-    # 06:00, 11:00, 16:30 and 19:00 Bangkok (23:00, 04:00, 09:30, 12:00 UTC).
-    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       phase:
-        description: "Scene to show (auto = by Thailand time). A forced scene lasts until the next scheduled run, at most 15 minutes."
+        description: "Static fallback scene to copy into assets/room.svg (auto = by Thailand time)."
         required: false
         default: "auto"
         type: choice
@@ -25,7 +22,7 @@ on:
 permissions:
   contents: write
 
-# A manual run overlapping a scheduled one would otherwise race to push.
+# Prevent overlapping manual runs from racing to push.
 concurrency:
   group: update-banner
   cancel-in-progress: false

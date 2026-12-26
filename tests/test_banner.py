@@ -31,34 +31,13 @@ SCRIPT = os.path.join(ROOT, "scripts", "set-banner.sh")
 PHASES = ("morning", "day", "golden", "night")
 SCENES = {p: os.path.join(ROOT, "assets", f"room-{p}.svg") for p in PHASES}
 BANNER = os.path.join(ROOT, "assets", "room.svg")
+WORKER_BANNER_URL = "https://clytie0x-banner.teerapatv-c.workers.dev/room.svg"
 BANGKOK_UTC_OFFSET_MIN = 7 * 60
-MAX_RUN_GAP_MIN = 15
 
 
 def read(path: str) -> str:
     with open(path, encoding="utf-8") as fh:
         return fh.read()
-
-
-def cron_field(spec: str, lo: int, hi: int) -> set[int]:
-    """Values of one cron field: *, N, A-B, any of those with /STEP, and comma lists."""
-    values: set[int] = set()
-    for part in spec.split(","):
-        rng, slash, step = part.partition("/")
-        if not re.fullmatch(r"\*|\d+(-\d+)?", rng) or (slash and not step.isdigit()):
-            raise ValueError(f"unsupported cron field: {spec!r}")
-        if rng == "*":
-            a, b = lo, hi
-        elif "-" in rng:
-            a, b = map(int, rng.split("-"))
-        else:
-            a = int(rng)
-            b = hi if slash else a  # "N/S" means N, N+S, ... up to the maximum
-        n = int(step) if slash else 1
-        if not (lo <= a <= b <= hi) or n < 1:
-            raise ValueError(f"cron field out of range: {spec!r}")
-        values.update(range(a, b + 1, n))
-    return values
 
 
 def expected_phase(minute_of_day: int) -> str:
@@ -199,49 +178,16 @@ class Workflow(unittest.TestCase):
     def setUp(self) -> None:
         self.yml = read(WORKFLOW)
 
-    def scheduled_minutes_utc(self) -> list[int]:
-        """Every minute of the day (UTC) at which a scheduled run is due."""
-        crons = re.findall(r'cron:\s*"([^"]+)"', self.yml)
-        self.assertTrue(crons, "no cron entries found")
-        minutes: set[int] = set()
-        for c in crons:
-            minute, hour, dom, month, dow = c.split()
-            self.assertEqual((dom, month, dow), ("*", "*", "*"), f"{c}: the banner must update every day")
-            minutes |= {h * 60 + m for h in cron_field(hour, 0, 23) for m in cron_field(minute, 0, 59)}
-        return sorted(minutes)
-
-    def test_runs_are_never_more_than_15_minutes_apart(self) -> None:
-        """GitHub starts scheduled runs late and may drop some; with one run per scene change
-        it was 4-10 hours late and golden hour was almost never shown.  So no single run may
-        matter: each one picks the scene from the clock, and the next is at most 15 min away."""
-        runs = self.scheduled_minutes_utc()
-        gaps = [(b - a - 1) % 1440 + 1 for a, b in zip(runs, runs[1:] + runs[:1])]
-        self.assertLessEqual(max(gaps), MAX_RUN_GAP_MIN, f"longest gap between scheduled runs: {max(gaps)} min")
-
-    def test_every_scene_change_is_picked_up_within_15_minutes(self) -> None:
-        """Cron is UTC; the scenes are Bangkok time (UTC+7)."""
-        runs = [(m + BANGKOK_UTC_OFFSET_MIN) % 1440 for m in self.scheduled_minutes_utc()]
-        starts = [m for m in range(1440) if expected_phase(m) != expected_phase(m - 1)]
-        self.assertEqual(len(starts), len(PHASES))
-        for s in starts:
-            lag = min((r - s) % 1440 for r in runs)
-            self.assertLessEqual(lag, MAX_RUN_GAP_MIN, f"{expected_phase(s)} starts {s // 60:02d}:{s % 60:02d}; first run {lag} min later")
-            self.assertEqual(expected_phase((s + lag) % 1440), expected_phase(s), "that run must still be inside the scene")
-
-    def test_nothing_is_scheduled_on_the_hour(self) -> None:
-        """The top of the hour is GitHub's documented peak, where runs are most delayed or dropped."""
-        self.assertEqual([m for m in self.scheduled_minutes_utc() if m % 60 == 0], [])
-
-    def test_cron_field_parser(self) -> None:
-        self.assertEqual(cron_field("7,22,37,52", 0, 59), {7, 22, 37, 52})
-        self.assertEqual(cron_field("*/15", 0, 59), {0, 15, 30, 45})
-        self.assertEqual(cron_field("1-9/4", 0, 59), {1, 5, 9})
-        self.assertEqual(cron_field("50/5", 0, 59), {50, 55})
-        self.assertEqual(cron_field("*", 0, 23), set(range(24)))
-        self.assertEqual(cron_field("23", 0, 23), {23})
-        for bad in ("60", "5-1", "*/0", "a", "", "1,,2"):
-            with self.assertRaises(ValueError, msg=bad):
-                cron_field(bad, 0, 59)
+    def test_schedule_trigger_is_disabled_in_favor_of_worker(self) -> None:
+        """Live updates come from Cloudflare Worker; keep workflow_dispatch only as a manual fallback."""
+        active_lines = [
+            line for line in self.yml.splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        active = "\n".join(active_lines)
+        self.assertIsNone(re.search(r"^\s*schedule\s*:", active, re.M), "schedule trigger must stay disabled")
+        self.assertIsNone(re.search(r"^\s*-?\s*cron\s*:", active, re.M), "cron entry must stay disabled")
+        self.assertIsNotNone(re.search(r"^\s*workflow_dispatch\s*:", active, re.M))
 
     def test_bangkok_has_a_fixed_utc_offset(self) -> None:
         """The UTC schedule only lines up with the Bangkok scenes if Asia/Bangkok never shifts (no DST)."""
@@ -312,8 +258,8 @@ class Readme(unittest.TestCase):
             if not re.match(r"[a-z]+:", src):
                 self.assertTrue(os.path.isfile(os.path.join(ROOT, src)), f"{src} does not exist")
 
-    def test_readme_shows_the_file_the_workflow_updates(self) -> None:
-        self.assertIn("./assets/room.svg", [a.get("src") for a, _ in self.imgs])
+    def test_readme_shows_the_live_worker_banner(self) -> None:
+        self.assertIn(WORKER_BANNER_URL, [a.get("src") for a, _ in self.imgs])
 
 
 # ------------------------------------------------------------------------- scene files

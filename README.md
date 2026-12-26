@@ -1,5 +1,4 @@
-<!-- After deploying worker/, replace ./assets/room.svg with https://<your-worker-url>/room.svg -->
-<a><img src="./assets/room.svg" width="100%" alt="Pixel art scene changing with Thailand time. A river winds toward the horizon, a computer and a lantern sit on a desk under a big tree, a campfire sits on the opposite bank, and a sloth hangs from a branch."></a>
+<a><img src="https://clytie0x-banner.teerapatv-c.workers.dev/room.svg" width="100%" alt="Live pixel art scene synced to Hat Yai, Thailand daylight and weather. A river winds toward the horizon, a computer and a lantern sit on a desk under a big tree, a campfire sits on the opposite bank, and a sloth hangs from a branch."></a>
 
 ### Teerapat Vatpitak (`clytie0x`)
 
@@ -16,4 +15,4 @@ Computer Science student at Prince of Songkla University — Hat Yai, Thailand.
 | [rust-index](https://github.com/clytie0x/rust-index) | Learn Rust from scratch in the zero-index style | HTML | — |
 | [asean-starquest-ctf-2026-writeup](https://github.com/clytie0x/asean-starquest-ctf-2026-writeup) | Write-ups and solver scripts for ASEAN StarQuest CTF 2026 | Python | — |
 
-<sub>Banner shifts with Thailand time (UTC+7).</sub>
+<sub>Live scene synced to Hat Yai, Thailand daylight &amp; weather (UTC+7).</sub>
