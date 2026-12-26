@@ -21,6 +21,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import optimize_svg as opt  # noqa: E402
 
+BASH = (
+    r"C:\Program Files\Git\bin\bash.exe"
+    if os.name == "nt" and os.path.isfile(r"C:\Program Files\Git\bin\bash.exe")
+    else "bash"
+)
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "time-of-day.yml")
 SCRIPT = os.path.join(ROOT, "scripts", "set-banner.sh")
 PHASES = ("morning", "day", "golden", "night")
@@ -83,14 +88,25 @@ class Sandbox:
         with open(self.banner, "w") as fh:
             fh.write("previous")
         fake_date = os.path.join(self.dir, "bin", "date")
-        with open(fake_date, "w") as fh:  # records the TZ it was called with
+        with open(fake_date, "w", encoding="utf-8", newline="\n") as fh:  # records the TZ it was called with
             fh.write('#!/bin/sh\nprintf "%s" "$TZ" > "$(dirname "$0")/tz"\necho "$FAKE_HM"\n')
         os.chmod(fake_date, 0o755)
 
     def run(self, *args: str, hm: str = "1200") -> subprocess.CompletedProcess:
-        env = dict(os.environ, FAKE_HM=hm, PATH=os.path.join(self.dir, "bin") + os.pathsep + os.environ["PATH"])
+        bin_dir = os.path.join(self.dir, "bin")
+        script_path = os.path.join(self.dir, "scripts", "set-banner.sh")
+        env = dict(os.environ, FAKE_HM=hm)
+        if os.name == "nt":
+            env["MSYS2_ARG_CONV_EXCL"] = "*"
+            posix_bin = "/" + bin_dir[0].lower() + bin_dir[2:].replace("\\", "/")
+            posix_script = "/" + script_path[0].lower() + script_path[2:].replace("\\", "/")
+            return subprocess.run(
+                [BASH, "-c", 'export PATH="$1:$PATH"; exec bash "$2" "${@:3}"', "_", posix_bin, posix_script, *args],
+                env=env, capture_output=True, text=True,
+            )
+        env["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
         return subprocess.run(
-            ["bash", os.path.join(self.dir, "scripts", "set-banner.sh"), *args],
+            [BASH, script_path, *args],
             env=env, capture_output=True, text=True,
         )
 
@@ -109,12 +125,42 @@ class SceneSelection(unittest.TestCase):
 
     def test_every_minute_of_the_day_selects_the_scheduled_scene(self) -> None:
         """Exhaustive over all 1440 minutes, including 08xx/09xx (the bash octal trap)."""
-        for m in range(24 * 60):
+        script_path = os.path.join(self.box.dir, "scripts", "set-banner.sh")
+        if os.name == "nt":
+            script_path = "/" + script_path[0].lower() + script_path[2:].replace("\\", "/")
+        loop = (
+            'set -euo pipefail; '
+            'source "$1"; '
+            'for ((m=0; m<1440; m++)); do '
+            'printf -v hm "%02d%02d" $((m / 60)) $((m % 60)); '
+            'printf "%s=" "$hm"; '
+            'phase_for_hm "$hm"; '
+            'done'
+        )
+        r = subprocess.run([BASH, "-c", loop, "_", script_path], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "", "a right answer reached through an error still counts as a bug")
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 1440)
+        for m, line in enumerate(lines):
             hm = f"{m // 60:02d}{m % 60:02d}"
-            r = self.box.run("auto", hm=hm)
             want = expected_phase(m)
+            self.assertEqual(line, f"{hm}={want}", hm)
+
+    def test_end_to_end_boundaries_and_octal_traps(self) -> None:
+        """Full script execution (including fake date, copy, stdout, stderr) at boundaries & 08xx/09xx."""
+        sample_hm = (
+            "0000", "0559", "0600",
+            "0800", "0808", "0859",
+            "0900", "0909", "0959",
+            "1059", "1100", "1629", "1630", "1859", "1900", "2359",
+        )
+        for hm in sample_hm:
+            m = int(hm[:2]) * 60 + int(hm[2:])
+            want = expected_phase(m)
+            r = self.box.run("auto", hm=hm)
             self.assertEqual(r.returncode, 0, f"{hm}: {r.stderr}")
-            self.assertEqual(r.stderr, "", f"{hm}: a right answer reached through an error still counts as a bug")
+            self.assertEqual(r.stderr, "", hm)
             self.assertEqual(r.stdout, f"phase={want}\n", hm)
             self.assertEqual(self.box.banner_content(), want, hm)
 
@@ -310,6 +356,41 @@ class Scenes(unittest.TestCase):
             s = read(f)
             self.assertEqual(opt.optimize(s), s, f"run: python3 scripts/optimize_svg.py assets/room-{p}.svg")
 
+    def test_scenes_have_single_style_and_no_unused_css(self) -> None:
+        for p, f in SCENES.items():
+            root = opt.ET.fromstring(read(f))
+            styles = list(root.iter(opt.SVG_NS + "style"))
+            self.assertLessEqual(len(styles), 1, f"{p}: expected at most 1 <style> tag")
+            if not styles:
+                continue
+            used_classes = {c for el in root.iter() for c in (el.get("class") or "").split()}
+            inline_anims = set()
+            for el in root.iter():
+                st = el.get("style")
+                if st:
+                    inline_anims.update(opt._extract_animations(st))
+            blocks = opt._parse_css_blocks(opt._strip_css_comments(styles[0].text or ""))
+            keyframes: list[str] = []
+            referenced_anims = set(inline_anims)
+            for header, body in blocks:
+                if header.startswith("@keyframes"):
+                    keyframes.append(header.split(None, 1)[1].strip())
+                elif header.startswith("@media"):
+                    for ih, ib in opt._parse_css_blocks(body):
+                        if ih.startswith("@"):
+                            continue
+                        for sel in ih.split(","):
+                            for cls in opt.CLASS_SEL.findall(sel):
+                                self.assertIn(cls, used_classes, f"{p}: unused class .{cls} in @media")
+                        referenced_anims.update(opt._extract_animations(ib))
+                elif not header.startswith("@"):
+                    for sel in header.split(","):
+                        for cls in opt.CLASS_SEL.findall(sel):
+                            self.assertIn(cls, used_classes, f"{p}: unused class .{cls}")
+                    referenced_anims.update(opt._extract_animations(body))
+            for kf in keyframes:
+                self.assertIn(kf, referenced_anims, f"{p}: unused @keyframes {kf}")
+
 
 # ------------------------------------------------------------------------- optimizer
 def rect_path(rects) -> str:
@@ -391,6 +472,59 @@ class Optimizer(unittest.TestCase):
             for a, b in zip(opt.D_ATTR.finditer(svg), opt.D_ATTR.finditer(out)):
                 self.assertEqual(opt.fill_cells(a.group(2)), opt.fill_cells(b.group(2)))
             self.assertEqual(opt.optimize(out), out)
+
+    def test_optimize_merges_styles_and_prunes_dead_css(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<style>.used{animation:spin 2s linear infinite}.dead,.also-dead{opacity:0}'
+            '@keyframes spin{to{opacity:1}}@keyframes unused_kf{to{opacity:0}}</style>'
+            '<style>.used,.dead{color:red}</style>'
+            '<g class="used"><path fill="red" d="M0 0h2v2h-2z"/></g></svg>'
+        )
+        out = opt.optimize(svg)
+        root = opt.ET.fromstring(out)
+        styles = list(root.iter(opt.SVG_NS + "style"))
+        self.assertEqual(len(styles), 1)
+        css = styles[0].text or ""
+        self.assertIn(".used{animation:spin 2s linear infinite}", css)
+        self.assertIn(".used{color:red}", css)
+        self.assertIn("@keyframes spin", css)
+        self.assertNotIn(".dead", css)
+        self.assertNotIn(".also-dead", css)
+        self.assertNotIn("unused_kf", css)
+        self.assertEqual(opt.optimize(out), out)
+
+    def test_optimize_keeps_shared_keyframes_and_reduced_motion(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<style>.fa{animation:fa 1s infinite}.wa{animation:fa .5s steps(1,end) infinite}'
+            '.ar{animation:6s steps(1,end) infinite}.ar{animation-name:ar_kf}'
+            '@keyframes fa{0%{opacity:1}50%{opacity:0}}'
+            '@keyframes ar_kf{0%{opacity:1}50%{opacity:0}}'
+            '@keyframes gone{0%{opacity:0}}'
+            '@media (prefers-reduced-motion:reduce){*{animation:none!important}.fa,.wa{opacity:0}.ar{opacity:1}}</style>'
+            '<g class="wa"><g class="ar"><path fill="red" d="M0 0h2v2h-2z"/></g></g></svg>'
+        )
+        out = opt.optimize(svg)
+        css = next(opt.ET.fromstring(out).iter(opt.SVG_NS + "style")).text or ""
+        self.assertIn(".wa{animation:fa .5s steps(1,end) infinite}", css)
+        self.assertIn("@keyframes fa", css)
+        self.assertIn("@keyframes ar_kf", css)
+        self.assertNotIn("@keyframes gone", css)
+        self.assertNotIn(".fa", css)
+        self.assertIn("@media (prefers-reduced-motion:reduce){*{animation:none!important}.wa{opacity:0}.ar{opacity:1}}", css)
+        self.assertEqual(opt.optimize(out), out)
+
+    def test_optimize_keeps_keyframes_referenced_by_inline_style(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<style>@keyframes pulse{to{opacity:.5}}@keyframes dead{to{opacity:0}}</style>'
+            '<g style="animation:pulse 1s infinite"><path fill="red" d="M0 0h2v2h-2z"/></g></svg>'
+        )
+        out = opt.optimize(svg)
+        css = next(opt.ET.fromstring(out).iter(opt.SVG_NS + "style")).text or ""
+        self.assertIn("@keyframes pulse", css)
+        self.assertNotIn("@keyframes dead", css)
 
 
 if __name__ == "__main__":

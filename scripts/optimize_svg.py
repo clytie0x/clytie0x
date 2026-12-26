@@ -25,6 +25,38 @@ from collections import defaultdict
 GRID = 2  # pixel-art cell size, in SVG user units
 SVG_NS = "{http://www.w3.org/2000/svg}"
 D_ATTR = re.compile(r'(<path\b[^>]*?\sd=")([^"]*)(")')
+STYLE_TAG = re.compile(r"(<style\b[^>]*>)(.*?)(</style>)", re.DOTALL)
+CLASS_SEL = re.compile(r"\.([A-Za-z_-][A-Za-z0-9_-]*)")
+ANIM_DECL = re.compile(r"\banimation(?:-name)?\s*:\s*([^;]+)", re.IGNORECASE)
+CSS_IDENT = re.compile(r"^[A-Za-z_-][A-Za-z0-9_-]*$")
+CSS_NUMBER_OR_TIME = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)(?:m?s)?$", re.IGNORECASE)
+ANIM_KEYWORDS = frozenset(
+    {
+        "none",
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "linear",
+        "ease",
+        "ease-in",
+        "ease-out",
+        "ease-in-out",
+        "step-start",
+        "step-end",
+        "infinite",
+        "normal",
+        "reverse",
+        "alternate",
+        "alternate-reverse",
+        "forwards",
+        "backwards",
+        "both",
+        "running",
+        "paused",
+        "auto",
+    }
+)
 TOKEN = re.compile(r"[MmHhVvZz]|-?\d+")
 
 Cells = frozenset  # of (cx, cy) grid-cell coordinates
@@ -190,6 +222,181 @@ def _pair(a: int, b: int) -> str:
     return f"{a}{'' if b < 0 else ' '}{b}"
 
 
+# ----------------------------------------------------------------------------- styles
+def _strip_css_comments(css: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+
+def _strip_parens(value: str) -> str:
+    prev = None
+    while prev != value:
+        prev = value
+        value = re.sub(r"\([^()]*\)", " ", value)
+    return value
+
+
+def _extract_animations(declarations: str) -> set[str]:
+    names: set[str] = set()
+    for match in ANIM_DECL.finditer(declarations):
+        value = match.group(1)
+        for item in value.split(","):
+            cleaned = re.sub(r"!important\b", " ", _strip_parens(item), flags=re.IGNORECASE)
+            for tok in cleaned.split():
+                low = tok.lower()
+                if low in ANIM_KEYWORDS or CSS_NUMBER_OR_TIME.match(tok):
+                    continue
+                if CSS_IDENT.match(tok):
+                    names.add(tok)
+    return names
+
+
+def _parse_css_blocks(css: str) -> list[tuple[str, str]]:
+    """Parse top-level CSS `header{body}` blocks while respecting nested braces."""
+    blocks: list[tuple[str, str]] = []
+    n = len(css)
+    i = 0
+    while i < n:
+        while i < n and css[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if css.startswith("/*", i):
+            end = css.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        brace = css.find("{", i)
+        if brace == -1:
+            break
+        header = css[i:brace].strip()
+        depth = 1
+        j = brace + 1
+        quote: str | None = None
+        while j < n and depth > 0:
+            ch = css[j]
+            if quote:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            else:
+                if ch in ('"', "'"):
+                    quote = ch
+                elif css.startswith("/*", j):
+                    end = css.find("*/", j + 2)
+                    j = n if end == -1 else end + 2
+                    continue
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            j += 1
+        if depth != 0:
+            raise ValueError(f"unbalanced CSS braces in block: {header[:60]!r}")
+        body = css[brace + 1 : j - 1].strip()
+        blocks.append((header, body))
+        i = j
+    return blocks
+
+
+def _filter_selector_list(selector_list: str, used_classes: set[str]) -> str:
+    kept: list[str] = []
+    for raw_sel in selector_list.split(","):
+        sel = raw_sel.strip()
+        if not sel:
+            continue
+        classes = CLASS_SEL.findall(sel)
+        if not classes or all(c in used_classes for c in classes):
+            kept.append(sel)
+    return ",".join(kept)
+
+
+def _prune_rule_blocks(blocks: list[tuple[str, str]], used_classes: set[str]) -> tuple[list[str], set[str]]:
+    out: list[str] = []
+    anims: set[str] = set()
+    for header, body in blocks:
+        if header.startswith("@"):
+            out.append(f"{header}{{{body}}}")
+            continue
+        sel = _filter_selector_list(header, used_classes)
+        if not sel:
+            continue
+        anims.update(_extract_animations(body))
+        out.append(f"{sel}{{{body}}}")
+    return out, anims
+
+
+def optimize_styles(svg: str) -> str:
+    """Merge all <style> blocks into one and drop unused class selectors and @keyframes."""
+    matches = list(STYLE_TAG.finditer(svg))
+    if not matches:
+        return svg
+
+    root = ET.fromstring(svg)
+    used_classes: set[str] = set()
+    referenced_anims: set[str] = set()
+    for el in root.iter():
+        cls = el.get("class")
+        if cls:
+            used_classes.update(cls.split())
+        inline_style = el.get("style")
+        if inline_style:
+            referenced_anims.update(_extract_animations(inline_style))
+
+    combined_css = "\n".join(_strip_css_comments(m.group(2)) for m in matches)
+    top_blocks = _parse_css_blocks(combined_css)
+
+    # First pass: filter normal rules and @media blocks; collect referenced animations.
+    kept_items: list[tuple[str, str]] = []  # ("raw", css) or ("kf", name, body) -> store (kind, content)
+    kf_entries: list[tuple[str, str]] = []
+    for header, body in top_blocks:
+        if header.startswith("@keyframes"):
+            parts = header.split(None, 1)
+            kf_name = parts[1].strip() if len(parts) > 1 else ""
+            kf_entries.append((kf_name, f"{header}{{{body}}}"))
+            kept_items.append(("kf", kf_name))
+        elif header.startswith("@media"):
+            inner_blocks = _parse_css_blocks(body)
+            pruned_inner, inner_anims = _prune_rule_blocks(inner_blocks, used_classes)
+            referenced_anims.update(inner_anims)
+            if pruned_inner:
+                kept_items.append(("raw", f"{header}{{{''.join(pruned_inner)}}}"))
+        elif header.startswith("@"):
+            kept_items.append(("raw", f"{header}{{{body}}}"))
+        else:
+            sel = _filter_selector_list(header, used_classes)
+            if not sel:
+                continue
+            referenced_anims.update(_extract_animations(body))
+            kept_items.append(("raw", f"{sel}{{{body}}}"))
+
+    # Second pass: preserve original order while dropping unreferenced @keyframes.
+    kf_iter = iter(kf_entries)
+    final_parts: list[str] = []
+    for kind, content in kept_items:
+        if kind == "kf":
+            kf_name, kf_css = next(kf_iter)
+            if kf_name in referenced_anims:
+                final_parts.append(kf_css)
+        else:
+            final_parts.append(content)
+
+    merged = "".join(final_parts)
+    if merged == matches[0].group(2) and len(matches) == 1:
+        return svg
+
+    out_chunks: list[str] = []
+    last = 0
+    for idx, m in enumerate(matches):
+        out_chunks.append(svg[last : m.start()])
+        if idx == 0:
+            if merged:
+                out_chunks.append(f"{m.group(1)}{merged}{m.group(3)}")
+        last = m.end()
+    out_chunks.append(svg[last:])
+    return "".join(out_chunks)
+
+
 # ----------------------------------------------------------------------------- driver
 def stroke_can_reach_a_path(svg: str) -> bool:
     """True if any <path> could be stroked: stroke is inherited, so check ancestors too."""
@@ -218,9 +425,11 @@ def optimize(svg: str) -> str:
         return m.group(1) + new + m.group(3)
 
     result = D_ATTR.sub(repl, svg)
-    blank = lambda s: D_ATTR.sub(r"\1\3", s)  # noqa: E731
+    result = optimize_styles(result)
+    blank = lambda s: STYLE_TAG.sub("", D_ATTR.sub(r"\1\3", s))  # noqa: E731
     if blank(result) != blank(svg):
-        raise AssertionError("something other than path data changed")
+        raise AssertionError("something other than path data or style blocks changed")
+    ET.fromstring(result)
     return result
 
 
@@ -240,7 +449,7 @@ def main(argv: list[str]) -> int:
                 print(f"{f}: not optimized; run: python3 scripts/optimize_svg.py {f}")
                 status = 1
         elif new != src:
-            with open(f, "w", encoding="utf-8") as fh:
+            with open(f, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(new)
             print(f"{f}: {len(src):,} -> {len(new):,} bytes")
         else:
