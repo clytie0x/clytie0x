@@ -1,0 +1,19 @@
+# Local planning and scratch files
+/PLAN.md
+/private/
+/tmp/
+*.tmp
+*.bak
+*.log
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
